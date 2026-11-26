@@ -26,6 +26,7 @@ PASTA_APP = os.path.dirname(os.path.abspath(__file__))
 PASTA_PHASE = os.path.join(PASTA_APP, "Phase")
 PASTA_ESTUDO_ER = os.environ.get("ERIS_PASTA_ESTUDO_ER") or os.path.join(PASTA_APP, "Estudo_Er")
 PASTA_VAL = os.path.join(PASTA_ESTUDO_ER, "Validacao_CST")            # projetos "Val_*.cst" (+ .mat)
+PASTA_CURVAS = os.path.join(PASTA_ESTUDO_ER, "Curvas_Er_Fase")        # projetos "Celula_*.cst" (curva fase–εr)
 
 # ----------------------------------------------------------------------------- constantes
 C0 = 299792458.0
@@ -133,15 +134,9 @@ def nomes_curva(p: Params):
     return f"{fTag}_h{hTag}{suf}.txt", f"{fTag}_h{hTag}.txt", fTag, hTag, thI
 
 
-def carregar_curva(p: Params, pasta: str = PASTA_PHASE) -> Curva:
-    fich, fichNormal, _, _, thI = nomes_curva(p)
-    aviso = ""
-    if (not os.path.isfile(os.path.join(pasta, fich)) and fich != fichNormal
-            and os.path.isfile(os.path.join(pasta, fichNormal))):
-        aviso = (f"Não existe a curva {fich} (incidência de {thI}°). Vou usar a de incidência "
-                 f"normal ({fichNormal}): os εr são uma aproximação.")
-        fich = fichNormal
-    dados = np.loadtxt(os.path.join(pasta, fich), comments="#", ndmin=2)
+def ler_ficheiro_curva(caminho: str):
+    """Lê um ficheiro de curva (εr, fase [°], |S11|) e devolve (er, fase relativa unwrap, amp)."""
+    dados = np.loadtxt(caminho, comments="#", ndmin=2)
     er = dados[:, 0].copy()
     fase = dados[:, 1].copy()
     amp = dados[:, 2].copy() if dados.shape[1] >= 3 else np.ones(len(er))
@@ -149,7 +144,89 @@ def carregar_curva(p: Params, pasta: str = PASTA_PHASE) -> Curva:
     f = np.concatenate([[0], (np.diff(fase) > 0).astype(float)])
     fase = fase + 360 * (f.sum() - np.cumsum(f))
     fase = fase - fase.min()
+    return er, fase, amp
+
+
+def carregar_curva(p: Params, pasta: str = PASTA_PHASE) -> Curva:
+    fich, fichNormal, _, _, thI = nomes_curva(p)
+    aviso = ""
+    if not os.path.isfile(os.path.join(pasta, fich)):
+        dica = "Usa o botão «Simular curva εr–fase (CST)» para a calcular."
+        if fich != fichNormal and os.path.isfile(os.path.join(pasta, fichNormal)):
+            aviso = (f"Não existe a curva {fich} (incidência de {thI}°). Vou usar a de incidência "
+                     f"normal ({fichNormal}): os εr são uma aproximação.\n{dica}")
+            fich = fichNormal
+        else:
+            raise FileNotFoundError(f"Não existe a curva {fich} em {pasta}.\n{dica}")
+    er, fase, amp = ler_ficheiro_curva(os.path.join(pasta, fich))
     return Curva(fich, er, fase, amp, float(fase.max()), aviso)
+
+
+# ----------------------------------------------------------------------------- curva fase–εr: simulação da célula
+def polarizacao_curva(p: Params) -> str:
+    """Polarização horizontal: incidência no plano da elevação (Az_i = 0) -> TE; no azimute -> TM."""
+    return "TE" if abs(p.Az_i) < 1e-9 else "TM"
+
+
+def angulos_floquet(p: Params):
+    """(θ, φ) da incidência para as fronteiras unit cell do CST: θ arredondado como no nome da curva;
+    φ = 0 (plano x-z, azimute) ou 90 (plano y-z, elevação)."""
+    thI = nomes_curva(p)[4]
+    return float(thI), (0.0 if polarizacao_curva(p) == "TM" else 90.0)
+
+
+def gamma_tl(er, freq_ghz: float, h_mm: float, th_deg: float = 0.0, pol: str = "TE", tand: float = TAND):
+    """Estimativa de Γ de um dielétrico (εr, h) sobre plano de massa, pelo modelo de linha de transmissão:
+        kz = k0·√(εr − sin²θ),  Z_TE = η0·k0/kz,  Z_TM = η0·kz/(k0·εr)
+        Zin = j·Z·tan(kz·h),    Γ = (Zin − Z0)/(Zin + Z0),  Z0 = Z(εr = 1).
+    Só serve para escolher os εr a simular no CST (a curva usada pela app vem sempre do CST)."""
+    er = np.asarray(er, float) * (1 - 1j * tand)
+    k0 = 2 * np.pi * freq_ghz * 1e9 / C0
+    s2 = sind(th_deg) ** 2
+    kz = k0 * np.sqrt(er - s2 + 0j)
+    kz0 = k0 * np.sqrt(1 - s2 + 0j)
+    if pol == "TE":
+        Z, Z0 = ETA0 * k0 / kz, ETA0 * k0 / kz0
+    else:
+        Z, Z0 = ETA0 * kz / (k0 * er), ETA0 * kz0 / k0
+    Zin = 1j * Z * np.tan(kz * h_mm * 1e-3)
+    return (Zin - Z0) / (Zin + Z0)
+
+
+def er_amostras(p: Params, passo_deg: float = 8.0) -> np.ndarray:
+    """εr a simular no CST: de 1 a 3,8× a ressonância de λ/4 (√εr·h = λ/4), como nas curvas que já
+    existem (3,9 GHz, h = 1,524 mm: até ~600), espaçados de ~passo_deg na fase estimada, para haver
+    pontos onde a fase varia depressa (perto da ressonância) e poucos onde quase não varia."""
+    th, _ = angulos_floquet(p)
+    lam_mm = C0 / (p.Freq * 1e9) * 1e3
+    er_res = (lam_mm / (4 * p.h_mm)) ** 2 + sind(th) ** 2
+    er_max = max(3.8 * er_res, 10.0)
+    erF = np.linspace(1, er_max, 20000)
+    ph = np.rad2deg(np.unwrap(np.angle(gamma_tl(erF, p.Freq, p.h_mm, th, polarizacao_curva(p)))))
+    ph = ph[0] - ph                                        # fase acumulada (crescente)
+    alvo = np.arange(0, ph[-1], passo_deg)
+    er = np.interp(alvo, ph, erF)
+    er = np.unique(np.round(np.concatenate([er, [1.0, er_max]]), 3))
+    return er
+
+
+def gravar_curva(p: Params, er, fase, amp, info: str = "", pasta: str = PASTA_PHASE) -> str:
+    """Grava a curva em Phase/<f>_h<h>[_th<ângulo>].txt (o nome que carregar_curva procura)."""
+    thI = nomes_curva(p)[4]
+    pol = polarizacao_curva(p)
+    desc = f"{g(p.Freq)} GHz, h={g(p.h_mm)} mm"
+    if thI:
+        plano = "elevacao" if pol == "TE" else "azimute"
+        desc += f", incid. {thI} graus no plano da {plano}, pol. horizontal ({pol})"
+    if info:
+        desc += f", {info}"
+    os.makedirs(pasta, exist_ok=True)
+    caminho = os.path.join(pasta, nomes_curva(p)[0])
+    with open(caminho, "w", encoding="utf-8") as f:
+        f.write(f'#\n#"er"\t"{desc}"\t"|S11|"\n#----------------\n')
+        for a, b, c in zip(er, fase, amp):
+            f.write(f"{a:.6g}\t{b:.10f}\t{c:.10f}\n")
+    return caminho
 
 
 # ----------------------------------------------------------------------------- resultados

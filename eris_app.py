@@ -177,6 +177,29 @@ class TrabalhoCST(QThread):
         self.feito.emit(ok, falhas)
 
 
+class TrabalhoCurva(QThread):
+    """Simulação da célula unitária no CST (curva fase–εr), ponto a ponto."""
+    progresso = Signal(str)
+    ponto = Signal(int, int)            # ponto k de n que começou
+    feito = Signal(str, str)            # caminho do .txt ("" se falhou), mensagem de erro
+
+    def __init__(self, p):
+        super().__init__()
+        self.p, self.parar = p, False
+
+    def run(self):
+        import pythoncom
+        import ris_cst
+        pythoncom.CoInitialize()
+        try:
+            txt = ris_cst.simular_celula(self.p, self.progresso.emit, lambda: self.parar, self.ponto.emit)
+            self.feito.emit(txt, "")
+        except Exception as e:
+            self.feito.emit("", str(e))
+        finally:
+            pythoncom.CoUninitialize()
+
+
 # ============================================================================ janela principal
 class App(QMainWindow):
     def __init__(self):
@@ -247,6 +270,13 @@ class App(QMainWindow):
         self.btCalc = QPushButton("Calculate")
         self.btCalc.clicked.connect(lambda: self.calcular(None))
         G.addWidget(barra(self.cbCST, self.ddDiel, stretch_last=False), 3, 4)
+        self.btCurva = QPushButton("Simular curva εr–fase (CST)")
+        self.btCurva.setToolTip("Simula no CST a célula unitária (dielétrico de espessura h sobre plano de massa; "
+                                "fronteiras unit cell, open (add space) em cima, porta Floquet, Frequency Domain) "
+                                "para vários εr, à frequência, h e ângulo de incidência atuais.\n"
+                                "O projeto .cst fica em Estudo_Er/Curvas_Er_Fase/ e a curva .txt em Phase/.")
+        self.btCurva.clicked.connect(self.calcular_curva)
+        G.addWidget(self.btCurva, 4, 4)
         G.addWidget(self.btCalc, 3, 5)
         G.setColumnStretch(1, 1); G.setColumnStretch(3, 1)     # espaço extra vai para as caixas numéricas
         V.addWidget(gb)
@@ -257,7 +287,7 @@ class App(QMainWindow):
         self.tFase, self.figFase = figura()
         self.tCurva, self.figCurva = figura()
         self.tabs.addTab(self.tFase, "Phase Distribution (in degrees)")
-        self.tabs.addTab(self.tCurva, "Phase vs Capacitance ")
+        self.tabs.addTab(self.tCurva, "Phase vs εr")
         self.cont = {}
         for nome in ["RIS Info", "Diagrama de radiação", "Mapa 2D"]:
             w = QWidget(); l = QVBoxLayout(w); l.setContentsMargins(6, 6, 6, 0)
@@ -294,6 +324,71 @@ class App(QMainWindow):
                          Freq=self.Freq.value(), h_mm=self.H.value(), Az_i=self.Az_i.value(),
                          El_i=self.El_i.value(), Az_r=self.Az_r.value(), El_r=self.El_r.value(),
                          usarDelta=self.usarDelta)
+
+    # ------------------------------------------------------------------ curva εr–fase (simulação da célula no CST)
+    def calcular_curva(self):
+        if self.worker is not None and self.worker.isRunning():
+            QMessageBox.information(self, "CST", "O CST ainda está a trabalhar; espera que termine.")
+            return
+        p = self.params()
+        fich = rc.nomes_curva(p)[0]
+        n = len(rc.er_amostras(p))
+        txt = (f"Vou simular no CST a célula unitária ({rc.g(p.Px*1e3)} × {rc.g(p.Py*1e3)} mm, h = {rc.g(p.h_mm)} mm, "
+               f"{rc.g(p.Freq)} GHz, incidência {rc.nomes_curva(p)[4]}°, {rc.polarizacao_curva(p)}) "
+               f"para {n} valores de εr.\nCada ponto demora ~10–40 s.\n\n"
+               f"Projeto: Estudo_Er/Curvas_Er_Fase/\nCurva: Phase/{fich}")
+        if os.path.isfile(os.path.join(rc.PASTA_PHASE, fich)):
+            txt += f"\n\nATENÇÃO: já existe Phase/{fich}; vai ser substituído."
+        if QMessageBox.question(self, "Simular curva εr–fase", txt + "\n\nContinuar?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+            return
+
+        dlg = QProgressDialog("A ligar ao CST...", "Cancelar", 0, n, self)
+        dlg.setWindowTitle("Curva εr–fase (CST)")
+        dlg.setWindowModality(Qt.WindowModal); dlg.setMinimumDuration(0); dlg.setMinimumWidth(560)
+        dlg.setAutoClose(False); dlg.setAutoReset(False)
+        self.worker = w = TrabalhoCurva(p)
+        est = {"msg": "A ligar ao CST...", "t0": time.time(), "k": 0, "tk": None}
+
+        def mmss(s):
+            s = int(round(s)); m, s = divmod(s, 60); h, m = divmod(m, 60)
+            return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+        def atualizar():
+            d = time.time() - est["t0"]
+            linhas = [est["msg"], "", f"Decorrido: {mmss(d)}"]
+            k = est["k"]
+            if k > 1 and est["tk"]:
+                media = (est["tk"] - est["t0"]) / (k - 1)
+                linhas[-1] += f"   ·   restante estimado: ~{mmss(media * (n - k + 1))}"
+            dlg.setLabelText("\n".join(linhas))
+
+        def novo_ponto(k, _n):
+            est["k"] = k; est["tk"] = time.time(); dlg.setValue(k - 1); atualizar()
+
+        def novo_msg(t):
+            est["msg"] = t; atualizar()
+
+        def cancelar():
+            w.parar = True
+            est["msg"] = "A cancelar: espera que o CST termine o ponto atual..."
+            dlg.show(); atualizar()
+
+        relogio = QTimer(dlg); relogio.timeout.connect(atualizar); relogio.start(1000)
+        w.progresso.connect(novo_msg); w.ponto.connect(novo_ponto)
+        dlg.canceled.connect(cancelar)
+
+        def fim(caminho, erro):
+            relogio.stop(); dlg.close()
+            if not caminho:
+                QMessageBox.warning(self, "Curva εr–fase (CST)", f"A simulação da célula não terminou:\n{erro}")
+                return
+            print(f"Curva εr–fase (CST) gravada em {caminho}  ({mmss(time.time() - est['t0'])})")
+            self.calcular(None)
+            self.tabs.setCurrentWidget(self.tCurva)
+        w.feito.connect(fim)
+        dlg.show(); atualizar()
+        w.start()
 
     # ------------------------------------------------------------------ cálculo (CalculateButtonPushed)
     def calcular(self, fonte=None):

@@ -421,3 +421,96 @@ def validar_dielectrico(R: rc.Resultado, caso: str, progresso=print) -> rc.ValCS
     except Exception:
         pass
     return rc.ValCST(caso, ang, campo, azC, elC, mapa, time.time() - t0, ficheiro, False)
+
+
+# ============================================================================ curva fase–εr (célula unitária)
+def _vba_celula(p: rc.Params, esp_mm: float) -> dict:
+    """Célula unitária: dielétrico (εr = parâmetro "er") de espessura h sobre plano de massa PEC.
+    Fronteiras unit cell em x e y (com o ângulo de incidência), elétrica em baixo e open (add space)
+    em cima, com uma porta Floquet de 2 modos (1 = TE(0,0), 2 = TM(0,0)) referida à superfície."""
+    Px, Py, h, f = p.Px * 1e3, p.Py * 1e3, p.h_mm, p.Freq
+    th, ph = rc.angulos_floquet(p)
+    return {
+        "define units": ('With Units\n.Geometry "mm"\n.Frequency "GHz"\n.Time "ns"\nEnd With\n'
+                         f'Solver.FrequencyRange "{rc.g(0.95*f)}", "{rc.g(1.05*f)}"'),
+        "define parameter er": 'MakeSureParameterExists "er", "1"',
+        "define material (er)": ('With Material\n.Reset\n.Name "substrato"\n.FrqType "all"\n.Type "Normal"\n'
+                                 f'.Epsilon "er"\n.Mu "1.0"\n.TanD "{rc.g(rc.TAND)}"\n.TanDFreq "{rc.g(f)}"\n'
+                                 '.TanDGiven "True"\n.TanDModel "ConstTanD"\n.Create\nEnd With'),
+        "define unit cell": (f'With Brick\n.Reset\n.Name "substrato"\n.Component "celula"\n.Material "substrato"\n'
+                             f'.Xrange "{-Px/2:.4f}", "{Px/2:.4f}"\n.Yrange "{-Py/2:.4f}", "{Py/2:.4f}"\n'
+                             f'.Zrange "0", "{rc.g(h)}"\n.Create\nEnd With\n'
+                             f'With Brick\n.Reset\n.Name "GND"\n.Component "celula"\n.Material "PEC"\n'
+                             f'.Xrange "{-Px/2:.4f}", "{Px/2:.4f}"\n.Yrange "{-Py/2:.4f}", "{Py/2:.4f}"\n'
+                             f'.Zrange "{rc.g(-rc.TGND_MM)}", "0"\n.Create\nEnd With'),
+        "define boundaries and floquet port": (
+            'With Boundary\n.Xmin "unit cell"\n.Xmax "unit cell"\n.Ymin "unit cell"\n.Ymax "unit cell"\n'
+            '.Zmin "electric"\n.Zmax "expanded open"\n.Xsymmetry "none"\n.Ysymmetry "none"\n.Zsymmetry "none"\n'
+            '.XPeriodicShift "0.0"\n.YPeriodicShift "0.0"\n.ZPeriodicShift "0.0"\n'
+            f'.PeriodicUseConstantAngles "False"\n.SetPeriodicBoundaryAngles "{rc.g(th)}", "{rc.g(ph)}"\n'
+            '.SetPeriodicBoundaryAnglesDirection "inward"\n.UnitCellFitToBoundingBox "True"\n'
+            '.UnitCellDs1 "0.0"\n.UnitCellDs2 "0.0"\n.UnitCellAngle "90.0"\nEnd With\n'
+            'With Background\n.ResetBackground\n.XminSpace "0"\n.XmaxSpace "0"\n.YminSpace "0"\n.YmaxSpace "0"\n'
+            f'.ZminSpace "0"\n.ZmaxSpace "{esp_mm:.3f}"\n.ApplyInAllDirections "False"\nEnd With\n'
+            'With FloquetPort\n.Reset\n.SetDialogTheta "0"\n.SetDialogPhi "0"\n'
+            '.SetPolarizationIndependentOfScanAnglePhi "0.0", "False"\n.SetSortCode "+beta/pw"\n'
+            '.SetCustomizedListFlag "False"\n.Port "Zmin"\n.SetNumberOfModesConsidered "2"\n'
+            '.Port "Zmax"\n.SetNumberOfModesConsidered "2"\n'
+            f'.SetDistanceToReferencePlane "{-esp_mm:.3f}"\nEnd With'),
+        "define solver (unit cell)": (
+            'ChangeSolverType "HF Frequency Domain"\n'
+            'With FDSolver\n.Reset\n.SetMethod "Tetrahedral", "General purpose"\n.OrderTet "Second"\n'
+            '.Type "Direct"\n.MeshAdaptionTet "True"\n.AddMonitorSamples "True"\n.ResetSampleIntervals "all"\n'
+            f'.AddSampleInterval "{rc.g(f)}", "{rc.g(f)}", "1", "Single", "False"\n'
+            '.UseParallelization "True"\nEnd With'),
+    }
+
+
+def _s11_floquet(mws, modo: int) -> complex:
+    """S11 do modo Floquet (1 = TE, 2 = TM) da última simulação, na frequência de trabalho."""
+    rt = _get(mws, "Resulttree")
+    o = rt.GetResultFromTreeItem(f"1D Results\S-Parameters\SZmax({modo}),Zmax({modo})", "3D:RunID:0")
+    n = o.GetN()
+    return complex(o.GetYRe(n - 1), o.GetYIm(n - 1))
+
+
+def simular_celula(p: rc.Params, progresso=print, cancelado=lambda: False, ponto=lambda k, n: None) -> str:
+    """Simula no CST a célula unitária para cada εr (Frequency Domain, porta Floquet) e grava a curva
+    fase–εr em Phase/<f>_h<h>[_th<ângulo>].txt. O projeto .cst fica em Estudo_Er/Curvas_Er_Fase/.
+    Devolve o caminho do .txt."""
+    os.makedirs(rc.PASTA_CURVAS, exist_ok=True)
+    fichTxt = rc.nomes_curva(p)[0]
+    ficheiro = os.path.join(rc.PASTA_CURVAS, "Celula_" + os.path.splitext(fichTxt)[0] + "_" + rc.tag_celula(p)
+                            + "_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".cst")
+    pol = rc.polarizacao_curva(p)
+    modo = 1 if pol == "TE" else 2
+    er = rc.er_amostras(p)
+    esp = rc.C0 / (p.Freq * 1e9) * 1e3 / 4                 # ar acima da célula: λ/4
+
+    progresso("A criar a célula unitária no CST...")
+    mws = _get(_cst(), "NewMWS")
+    for nome, vba in _vba_celula(p, esp).items():
+        _H(mws, nome, vba)
+    mws.SaveAs(ficheiro, "false")
+    fase, amp = [], []
+    try:
+        for k, e in enumerate(er, start=1):
+            if cancelado():
+                raise RuntimeError("cancelado pelo utilizador (a curva não foi gravada)")
+            ponto(k, len(er))
+            progresso(f"Célula unitária ({pol}): εr = {rc.g(e)}  —  ponto {k} de {len(er)}")
+            mws.StoreParameter("er", rc.g(e))
+            mws.Rebuild()
+            mws.RunSolver()
+            s = _s11_floquet(mws, modo)
+            fase.append(float(np.rad2deg(np.angle(s)) % 360))
+            amp.append(abs(s))
+    finally:
+        try:
+            mws.Save()
+            mws.Quit()
+        except Exception:
+            pass
+    info = (f"CST Floquet (FD solver), celula {rc.g(p.Px*1e3)} x {rc.g(p.Py*1e3)} mm, "
+            f"modo {pol}(0,0), fase de S11 na superficie; projeto {os.path.basename(ficheiro)}")
+    return rc.gravar_curva(p, er, fase, amp, info)
