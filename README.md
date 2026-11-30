@@ -8,10 +8,10 @@ Aplicação em Python (PySide6 + matplotlib) para o estudo teórico de uma **RIS
 
 1. **Fase ideal** de cada célula pela lei de Snell generalizada:
    φ(x, y) = −k [x (u<sub>i</sub> + u<sub>r</sub>) + y (v<sub>i</sub> + v<sub>r</sub>)], com u = cos El · sin Az e v = sin El.
-2. **Casos** contínuo e quantizados a 1, 2, 3 e 4 bits. Para cada caso escolhe a constante de fase global δ que maximiza a eficiência η = |Σ A·e<sup>j(φ<sub>r</sub>−φ<sub>i</sub>)</sup>|² / (MN)². O δ pode ser desligado no separador RIS Info.
+2. **Casos** contínuo e quantizados a 1, 2, 3 e 4 bits. A constante de fase global δ pode ser **Automática** (maximiza η = |Σ A·e<sup>j(φ<sub>r</sub>−φ<sub>i</sub>)</sup>|² / (MN)², preferindo em empate menos células ajustadas e o menor ε<sub>r</sub> máximo), **Desligada** (δ = 0°) ou **Manual** (valor fixo em graus), selecionável no painel superior *RIS Characteristics*.
 3. **Fase → ε<sub>r</sub>** através da curva fase–ε<sub>r</sub> da célula unitária, obtida por simulação Floquet no CST (ver a secção «Curvas fase–εr» abaixo).
-4. **Diagramas teóricos** (fator de rede × cos θ, RCS por ótica física): corte em azimute, mapa 2D Az × El, lóbulo principal, SLL e lóbulo espelho de 1 bit.
-5. **Validação no CST** (**Run CST Simulation**): simula a RIS com o dielétrico real (ε<sub>r</sub> por célula) e sobrepõe o resultado do CST à teoria, normalizado ao contínuo ou em RCS [dB(mm²)].
+4. **Diagramas teóricos** (fator de rede × √(cos θ<sub>i</sub> · cos θ<sub>r</sub>), RCS por conservação de potência / ótica física): corte em azimute, mapa 2D Az × El, lóbulo principal, SLL e lóbulo espelho de 1 bit.
+5. **Validação no CST** (**Run CST Simulation**): simula a RIS com o dielétrico real (ε<sub>r</sub> por célula) e sobrepõe o resultado do CST à teoria, normalizado ao contínuo ou em RCS [dBsm ou dB(mm²)].
 
 ## Requisitos
 

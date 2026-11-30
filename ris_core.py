@@ -90,6 +90,7 @@ class Params:
     Az_r: float = 30.0
     El_r: float = 0.0
     usarDelta: bool = True
+    deltaManual: float | None = None   # None: usa usarDelta (True=auto, False=0°); float: δ fixo [°]
 
 
 # ----------------------------------------------------------------------------- curva fase–εr
@@ -140,8 +141,9 @@ def ler_ficheiro_curva(caminho: str):
     er = dados[:, 0].copy()
     fase = dados[:, 1].copy()
     amp = dados[:, 2].copy() if dados.shape[1] >= 3 else np.ones(len(er))
-    # Unwrap: a fase desce com εr; cada subida corresponde a um salto de 360°
-    f = np.concatenate([[0], (np.diff(fase) > 0).astype(float)])
+    # Unwrap: a fase desce com εr; saltos de envoltório (360°) produzem subidas > 180°
+    # (o limiar de 180° evita falsos saltos causados por ruído numérico da malha do CST)
+    f = np.concatenate([[0], (np.diff(fase) > 180.0).astype(float)])
     fase = fase + 360 * (f.sum() - np.cumsum(f))
     fase = fase - fase.min()
     return er, fase, amp
@@ -149,17 +151,23 @@ def ler_ficheiro_curva(caminho: str):
 
 def carregar_curva(p: Params, pasta: str = PASTA_PHASE) -> Curva:
     fich, fichNormal, _, _, thI = nomes_curva(p)
-    aviso = ""
+    avisos = []
+    if abs(p.Az_i) >= 1e-9 and abs(p.El_i) >= 1e-9:
+        avisos.append(
+            f"Incidência oblíqua fora dos planos principais (Az_i = {g(p.Az_i)}°, El_i = {g(p.El_i)}°): "
+            "a polarização horizontal tem mistura de modos TE e TM, mas a curva fase–εr assume incidência "
+            "no plano do azimute (TM puro). Os εr são uma aproximação."
+        )
     if not os.path.isfile(os.path.join(pasta, fich)):
         dica = "Usa o botão «Simular curva εr–fase (CST)» para a calcular."
         if fich != fichNormal and os.path.isfile(os.path.join(pasta, fichNormal)):
-            aviso = (f"Não existe a curva {fich} (incidência de {thI}°). Vou usar a de incidência "
-                     f"normal ({fichNormal}): os εr são uma aproximação.\n{dica}")
+            avisos.append(f"Não existe a curva {fich} (incidência de {thI}°). Vou usar a de incidência "
+                          f"normal ({fichNormal}): os εr são uma aproximação.\n{dica}")
             fich = fichNormal
         else:
             raise FileNotFoundError(f"Não existe a curva {fich} em {pasta}.\n{dica}")
     er, fase, amp = ler_ficheiro_curva(os.path.join(pasta, fich))
-    return Curva(fich, er, fase, amp, float(fase.max()), aviso)
+    return Curva(fich, er, fase, amp, float(fase.max()), "\n\n".join(avisos))
 
 
 # ----------------------------------------------------------------------------- curva fase–εr: simulação da célula
@@ -289,7 +297,7 @@ class Resultado:
     el_s: float
     espNoCorte: bool
     log: list = field(default_factory=list)
-    cRCS: float = 0.0           # RCS [dB(mm²)] = 20·log10(|FR|·cosθ) + cRCS (ver rcs_const)
+    cRCS: float = 0.0           # RCS [dB(mm²)] = 20·log10(|FR|·√(cosθᵢ·cosθᵣ)) + cRCS (ver rcs_const)
 
     @property
     def nomes(self):
@@ -353,12 +361,23 @@ def calcular(p: Params, pasta_phase: str = PASTA_PHASE) -> Resultado:
     # ---- curva
     cv = carregar_curva(p, pasta_phase)
 
-    # ---- casos (δ ótimo por caso)
-    desvios = np.arange(0, 360, 0.5) if p.usarDelta else np.array([0.0])
+    # ---- casos (δ ótimo por caso, ou δ = 0°, ou δ manual)
+    if p.deltaManual is not None:
+        desvios = np.array([float(p.deltaManual) % 360.0])
+    elif p.usarDelta:
+        desvios = np.arange(0, 360, 0.5)
+    else:
+        desvios = np.array([0.0])
+
+    # Tolerância de desempate em η (~0.0004 dB): ignora ruído numérico de ~1e-5 em |S11| da curva Floquet.
+    # Em empate de eficiência, prefere menos células ajustadas e o menor εr máximo (menor acoplamento mútuo
+    # e menos memória na simulação CST).
+    TOL_ETA = 1e-4
     res = []
     for nb in NB_LIST:
         nome = nome_caso(nb)
-        melhor = -np.inf
+        cands = []
+        etaMax = -np.inf
         for dlt in desvios:
             Fi = np.mod(PH + dlt, 360)
             if nb == 0:
@@ -368,11 +387,20 @@ def calcular(p: Params, pasta_phase: str = PASTA_PHASE) -> Resultado:
                 Fs = np.mod(mround(Fi / passo) * passo, 360)
             Fr = cv.clamp(Fs)
             A = cv.fase2amp(Fr)
-            eta = abs(np.sum(A * np.exp(1j * np.deg2rad(Fr - Fi)))) ** 2 / Fi.size ** 2
-            if eta > melhor + 1e-12:                       # em empate fica o menor δ
-                melhor = eta; dBest = float(dlt)
-                FiB, FrB, AB, nFora = Fi, Fr, A, int(np.count_nonzero(Fs > cv.phMax))
-        ERq = cv.fase2er(FrB)
+            eta = float(abs(np.sum(A * np.exp(1j * np.deg2rad(Fr - Fi)))) ** 2 / Fi.size ** 2)
+            if eta > etaMax:
+                etaMax = eta
+            cands.append((float(dlt), eta, Fi, Fr, A, int(np.count_nonzero(Fs > cv.phMax))))
+        bestKey = None
+        for dlt, eta, Fi, Fr, A, nF in cands:
+            if eta < etaMax - TOL_ETA:
+                continue
+            ER = cv.fase2er(Fr)
+            erMax = float(np.nanmax(ER)) if not np.all(np.isnan(ER)) else np.inf
+            key = (nF, round(erMax, 1), -round(eta, 7), dlt)
+            if bestKey is None or key < bestKey:
+                bestKey = key
+                melhor, dBest, FiB, FrB, AB, nFora, ERq = eta, dlt, Fi, Fr, A, nF, ER
         erOK = np.unique(np.round(ERq[~np.isnan(ERq)], 2))
         erroMax = float(np.max(np.abs(np.mod(FiB - FrB + 180, 360) - 180)))
         res.append(Caso(nome, nb, dBest, float(10 * np.log10(melhor)), FiB, FrB, AB, ERq, erroMax,
@@ -380,13 +408,18 @@ def calcular(p: Params, pasta_phase: str = PASTA_PHASE) -> Resultado:
         pr(f"» {nome:<8} δ = {dBest:5.1f}°   perda de fase = {res[-1].perda:6.3f} dB   "
            f"erro máx = {erroMax:5.1f}°   células ajustadas = {nFora}")
 
+    # ---- direção de incidência (cos θᵢ = wi)
+    wi = float(np.sqrt(max(1 - ui ** 2 - vi ** 2, 0)))
+    ci = max(wi, 1e-6)
+    kP = -np.array([ui, vi, wi])
+
     # ---- corte em azimute (El = El_r)
     az_s, el_s = 0.0 - p.Az_i, 0.0 - p.El_i         # especular (0.0 - x evita "-0")
     espNoCorte = abs(p.El_r - el_s) < 1e-9
     angF = np.arange(-90, 90 + 0.125, 0.25)
     uF = cosd(p.El_r) * sind(angF)
     vF = sind(p.El_r) * np.ones_like(angF)
-    feF = np.maximum(cosd(p.El_r) * cosd(angF), 1e-6)
+    feF = np.sqrt(ci * np.maximum(cosd(p.El_r) * cosd(angF), 1e-6))
     CUT = [np.abs(soma_array(r.fase, r.amp, II, JJ, p.Px, p.Py, k, uF, vF, ui, vi)) * feF for r in res]
     refC = float(CUT[I_CONT].max())                # normalizado ao contínuo
 
@@ -403,7 +436,7 @@ def calcular(p: Params, pasta_phase: str = PASTA_PHASE) -> Resultado:
     azg = np.arange(-90, 91, 1.0); elg = np.arange(-90, 91, 1.0)
     AZ, EL = np.meshgrid(azg, elg)
     U = cosd(EL) * sind(AZ); V = sind(EL)
-    FE = np.maximum(cosd(EL) * cosd(AZ), 1e-6)
+    FE = np.sqrt(ci * np.maximum(cosd(EL) * cosd(AZ), 1e-6))
     MAP = [np.abs(soma_array(r.fase, r.amp, II, JJ, p.Px, p.Py, k, U, V, ui, vi)) * FE for r in res]
     ref2 = float(MAP[I_CONT].max())
 
@@ -417,31 +450,35 @@ def calcular(p: Params, pasta_phase: str = PASTA_PHASE) -> Resultado:
         Gc = r.amp * np.exp(1j * np.deg2rad(r.fase + dRef))
         Z = ETA0 * (1 + Gc) / (1 - Gc + EPS)
         ZsCasos.append(np.maximum(Z.real, 0) + 1j * np.clip(Z.imag, -1e6, 1e6))
-    wi = np.sqrt(max(1 - ui ** 2 - vi ** 2, 0))
-    kP = -np.array([ui, vi, wi])
 
     cR = rcs_const(p.Px, p.Py, lam)
-    pr(f"» RCS (teoria, ótica física): pico do contínuo = {20*np.log10(ref2) + cR:.1f} dB(mm²) "
+    pk_mm2 = 20 * np.log10(ref2) + cR
+    norm_mm2 = 10 * np.log10(4 * np.pi * (N * p.Px * M * p.Py / lam) ** 2 * 1e6)
+    pr(f"» RCS (teoria, conservação de potência / ótica física): pico do contínuo = "
+       f"{pk_mm2 - 60:.1f} dBsm ({pk_mm2:.1f} dB(mm²)) "
        f"(placa {g(N*p.Px*1e3)} × {g(M*p.Py*1e3)} mm em incidência normal: "
-       f"{10*np.log10(4*np.pi*(N*p.Px*M*p.Py/lam)**2*1e6):.1f} dB(mm²))")
+       f"{norm_mm2 - 60:.1f} dBsm / {norm_mm2:.1f} dB(mm²))")
     return Resultado(p, cv, lam, k, ui, vi, ur, vr, II, JJ, PH, passoX, passoY, res, angF, CUT, refC,
                      lob, azg, elg, MAP, ref2, ZsCasos, kP, dRef, az_s, el_s, espNoCorte, log, cR)
 
 
 def rcs_const(Px: float, Py: float, lam: float) -> float:
     """Constante da RCS teórica [dB(mm²)].
-    Ótica física: cada célula (área a = Px·Py) com coeficiente de reflexão Γ = A·e^{jφ} espalha, a 1 m,
-    E = (a/λ)·Γ·cosθ·Eᵢ; somando as células, |E|/|Eᵢ| = (a/λ)·|FR|·cosθ e
-        σ = 4π·r²·|E|²/|Eᵢ|² = 4π·(a/λ)²·(|FR|·cosθ)²   [m²].
-    Em dB(mm²): σ = 20·log10(|FR|·cosθ) + 10·log10(4π·(a/λ)²·10⁶).
-    (Placa uniforme em incidência normal: |FR| = M·N -> σ = 4π·A²/λ², a RCS especular clássica.)"""
+    Conservação de potência / reciprocidade (abertura efetiva A·cosθᵢ e diretividade 4π·A·cosθᵣ/λ²):
+    cada célula (área a = Px·Py) contribui em campo proporcional a √(cosθᵢ·cosθᵣ), resultando em
+        σ = 4π·(a/λ)²·|FR|²·cosθᵢ·cosθᵣ   [m²].
+    Em dB(mm²): σ = 20·log10(|FR|·√(cosθᵢ·cosθᵣ)) + 10·log10(4π·(a/λ)²·10⁶).
+    Em dBsm (dB(m²)): subtrair 60 dB.
+    (Placa uniforme em incidência normal: |FR| = M·N, cosθᵢ = cosθᵣ = 1 -> σ = 4π·A²/λ².)"""
     return float(10 * np.log10(4 * np.pi * (Px * Py / lam) ** 2 * 1e6))
 
 
 # ----------------------------------------------------------------------------- CST: assinatura e ficheiros
 def assinatura(p: Params, ficheiroCurva: str) -> str:
+    tagDelta = (f"m{g(float(p.deltaManual) % 360.0)}" if p.deltaManual is not None
+                else str(int(bool(p.usarDelta))))
     return "|".join([str(int(p.M)), str(int(p.N)), g(p.Px), g(p.Py), g(p.Freq), g(p.h_mm), g(p.Az_i),
-                     g(p.El_i), g(p.Az_r), g(p.El_r), str(int(bool(p.usarDelta))), ficheiroCurva])
+                     g(p.El_i), g(p.Az_r), g(p.El_r), tagDelta, ficheiroCurva])
 
 
 def tag_celula(p: Params) -> str:
@@ -479,7 +516,21 @@ class ValCST:
     legado: bool
 
 
-def ler_mats(assin: str, nomes, pasta: str = PASTA_VAL, prefixo: str = PREF_IBC) -> dict:
+def _mat_compativel_com_R(fm: str, caso: str, R: Resultado | None, prefixo: str) -> bool:
+    """Se R for passado e o .cst ao lado do .mat existir, confirma que tem os mesmos εr / Zs e onda plana
+    (evita carregar um .mat antigo gerado com outro δ para a mesma assinatura base)."""
+    if R is None or caso not in R.nomes:
+        return True
+    fc = os.path.splitext(fm)[0] + ".cst"
+    if not os.path.isfile(fc):
+        return True
+    q = R.nomes.index(caso)
+    if prefixo == PREF_DIEL:
+        return array_compativel(fc, R, q, com_onda=True)
+    return projeto_compativel(fc, R, q)
+
+
+def ler_mats(assin: str, nomes, pasta: str = PASTA_VAL, prefixo: str = PREF_IBC, R: Resultado | None = None) -> dict:
     """Resultados já extraídos (<prefixo>*.mat) com a mesma assinatura -> {caso: ValCST} (o mais recente ganha)."""
     import scipy.io as sio
     out = {}
@@ -493,6 +544,8 @@ def ler_mats(assin: str, nomes, pasta: str = PASTA_VAL, prefixo: str = PREF_IBC)
                 continue
             if str(getattr(r, "grandeza", "")) != GRANDEZA_MAT:
                 continue                                  # .mat antigo (|E| em V/m): é preciso ler de novo
+            if not _mat_compativel_com_R(fm, str(r.caso), R, prefixo):
+                continue
             amp = lambda x: np.sqrt(np.maximum(x, 0) * 1e6)          # RCS m² -> √(mm²)
             out[str(r.caso)] = ValCST(str(r.caso), np.atleast_1d(r.ang).astype(float),
                                       amp(np.atleast_1d(r.campo).astype(float)),
@@ -504,7 +557,7 @@ def ler_mats(assin: str, nomes, pasta: str = PASTA_VAL, prefixo: str = PREF_IBC)
     return out
 
 
-def mats_antigos(assin: str, nomes, pasta: str = PASTA_VAL, prefixo: str = PREF_DIEL) -> dict:
+def mats_antigos(assin: str, nomes, pasta: str = PASTA_VAL, prefixo: str = PREF_DIEL, R: Resultado | None = None) -> dict:
     """Casos com .mat antigo (|E|, sem RCS) cujo projeto .cst ainda tem resultados -> {caso: ficheiro .cst}.
     Servem para voltar a ler esses projetos em RCS."""
     import scipy.io as sio
@@ -516,6 +569,8 @@ def mats_antigos(assin: str, nomes, pasta: str = PASTA_VAL, prefixo: str = PREF_
             r = sio.loadmat(fm, squeeze_me=True, struct_as_record=False)["reg"]
             if (str(r.assinatura) != assin or str(r.caso) not in nomes
                     or str(getattr(r, "grandeza", "")) == GRANDEZA_MAT):
+                continue
+            if not _mat_compativel_com_R(fm, str(r.caso), R, prefixo):
                 continue
             fc = os.path.splitext(fm)[0] + ".cst"
             if os.path.isfile(fc) and tem_resultados(fc) and solver_final(fc) == "HF Frequency Domain":
