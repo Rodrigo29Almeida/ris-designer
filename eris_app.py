@@ -295,7 +295,7 @@ class App(QMainWindow):
         self.spDelta = QDoubleSpinBox()
         self.spDelta.setRange(0.0, 359.5); self.spDelta.setSingleStep(0.5); self.spDelta.setDecimals(1)
         self.spDelta.setSuffix("°"); self.spDelta.setValue(self.deltaValor)
-        self.spDelta.setFont(QFont()); self.spDelta.setFixedWidth(82)
+        self.spDelta.setFont(QFont()); self.spDelta.setMinimumWidth(100)
         self.spDelta.setKeyboardTracking(False)
         self.spDelta.setEnabled(False)
         self.spDelta.setToolTip("Valor manual da constante de fase δ [°] (0° a 359.5°)")
